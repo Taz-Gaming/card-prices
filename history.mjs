@@ -37,10 +37,11 @@ async function get(url, kind = 'json') {
     try {
       const r = await fetch(url, { headers: { 'User-Agent': UA } });
       if (r.status === 404) return null;
+      if (r.status === 429) { const e = new Error('HTTP 429'); e.throttled = true; throw e; }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return kind === 'json' ? await r.json() : Buffer.from(await r.arrayBuffer());
     } catch (e) {
-      if (attempt === 3) throw new Error(`${url}: ${e.message}`);
+      if (e.throttled || attempt === 3) throw e;
       await sleep(2000 * attempt);
     }
   }
@@ -110,16 +111,31 @@ for (const [pid, rows] of live) if (tracked.has(pid)) for (const [sub, c] of row
 const have = new Set(columns.keys());
 const wanted = [];
 for (let n = dayNum(FIRST_DAY); n < today; n++) if (keepDay(n) && !have.has(n)) wanted.push(n);
-const batch = wanted.slice(-MAX_ARCHIVES); // newest first if there's a cap, so recent charts fill in first
+// Newest days first, so Day/Week/Month charts fill in before the older weekly points.
+const batch = wanted.slice().reverse().slice(0, MAX_ARCHIVES);
 console.log(`${wanted.length} archive day(s) missing, fetching ${batch.length} this run.`);
 const cats = Object.values(GAMES).map(String);
 let fetched = 0;
 let notInArchive = 0;
+let throttles = 0;
+const PACE_MS = Number(process.env.ARCHIVE_PACE_MS ?? 2000); // gentle on TCGCSV's server
 for (const n of batch) {
   const iso = isoOf(n);
   try {
-    await sleep(150);
-    const buf = await get(`${ARCHIVE_BASE}prices-${iso}.ppmd.7z`, 'buffer');
+    await sleep(PACE_MS);
+    let buf;
+    try {
+      buf = await get(`${ARCHIVE_BASE}prices-${iso}.ppmd.7z`, 'buffer');
+    } catch (e) {
+      if (!e.throttled) throw e;
+      throttles++;
+      if (throttles >= 2) { console.warn('TCGCSV asked us to slow down again. Stopping for today; the next run continues.'); break; }
+      const wait = Number(process.env.THROTTLE_WAIT_MS ?? 11 * 60 * 1000);
+      console.warn(`TCGCSV asked us to slow down (HTTP 429). Waiting ${Math.round(wait / 60000)} minutes, then continuing.`);
+      await sleep(wait);
+      buf = await get(`${ARCHIVE_BASE}prices-${iso}.ppmd.7z`, 'buffer').catch(() => undefined);
+      if (buf === undefined) { console.warn('Still throttled. Stopping for today; the next run continues.'); break; }
+    }
     if (!buf) { console.warn(`No archive for ${iso}`); notInArchive++; continue; }
     await rm(TMP, { recursive: true, force: true });
     await mkdir(TMP, { recursive: true });
@@ -143,6 +159,7 @@ for (const n of batch) {
     console.warn(`Skipping ${iso}: ${e.message}`);
   }
 }
+if (throttles) console.log(`Throttled ${throttles} time(s) by TCGCSV this run.`);
 await rm(TMP, { recursive: true, force: true });
 
 // ---- 5. Thin out old days (keep recent days + Sundays) and write one file per set
