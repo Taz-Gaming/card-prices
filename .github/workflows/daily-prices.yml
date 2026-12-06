@@ -17,13 +17,21 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node sync.mjs public
+      - name: Download today's prices
+        run: node sync.mjs public
+      - name: Install 7-Zip (to open TCGCSV's daily price archives)
+        run: sudo apt-get install -y p7zip-full
+      - name: Update price history
+        run: node history.mjs public
+        env:
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+          NODE_OPTIONS: --max-old-space-size=6144
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
