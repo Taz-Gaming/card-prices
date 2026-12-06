@@ -40,6 +40,7 @@ async function syncGame(game, categoryId) {
   const groups = (await get(`${BASE}/${categoryId}/groups`)).results || [];
   const sets = [];
   const cards = [];
+  const sealed = []; // booster boxes, ETBs, packs, tins… (products with no card number or rarity)
   const prices = {};
   for (const [i, g] of groups.entries()) {
     try {
@@ -48,9 +49,9 @@ async function syncGame(game, categoryId) {
       for (const p of products) {
         const number = ext(p, 'Number');
         const rarity = ext(p, 'Rarity');
-        if (!number && !rarity) continue; // sealed product, accessories
         keep.add(p.productId);
-        cards.push([p.productId, p.name, g.groupId, number, rarity]);
+        if (!number && !rarity) sealed.push([p.productId, p.name, g.groupId]);
+        else cards.push([p.productId, p.name, g.groupId, number, rarity]);
       }
       if (keep.size) {
         sets.push([g.groupId, g.name, g.abbreviation || '', (g.publishedOn || '').slice(0, 10)]);
@@ -65,7 +66,7 @@ async function syncGame(game, categoryId) {
     }
     if (i % 25 === 0) console.log(`${game}: ${i + 1}/${groups.length} sets, ${cards.length} cards`);
   }
-  return { game, sets, cards, prices };
+  return { game, sets, cards, sealed, prices };
 }
 
 const tcgcsvUpdated = (await get('https://tcgcsv.com/last-updated.txt', true)).trim();
@@ -77,8 +78,8 @@ for (const [game, id] of Object.entries(GAMES)) {
   const data = await syncGame(game, id);
   const json = JSON.stringify({ ...data, updated });
   await writeFile(`${OUT}/${game}.json`, json);
-  meta.games[game] = { updated, cards: data.cards.length, sets: data.sets.length, bytes: json.length };
-  console.log(`${game}: ${data.cards.length} cards in ${data.sets.length} sets (${(json.length / 1e6).toFixed(1)} MB)`);
+  meta.games[game] = { updated, cards: data.cards.length, sealed: data.sealed.length, sets: data.sets.length, bytes: json.length };
+  console.log(`${game}: ${data.cards.length} cards, ${data.sealed.length} sealed products in ${data.sets.length} sets (${(json.length / 1e6).toFixed(1)} MB)`);
 }
 
 await writeFile(`${OUT}/meta.json`, JSON.stringify(meta, null, 2));

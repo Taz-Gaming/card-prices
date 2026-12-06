@@ -16,7 +16,10 @@ const GAMES = { pokemon: 3, onepiece: 68, magic: 1 };
 const RECENT_DAYS = 35;
 const MIN_PRICE = 0.5;
 const FIRST_DAY = '2024-02-08';
-const MAX_ARCHIVES = Number(process.env.MAX_ARCHIVES || 400); // per run, so a long backfill can span runs
+const MAX_ARCHIVES = Number(process.env.MAX_ARCHIVES || 400);
+// Bump when the history starts covering new products, so older days are fetched again to fill them in.
+// 2 = sealed products added.
+const HISTORY_VERSION = 2; // per run, so a long backfill can span runs
 const ARCHIVE_BASE = process.env.ARCHIVE_BASE || 'https://tcgcsv.com/archive/tcgplayer/';
 const UA = 'CardBinderPriceSync/1.0 (personal collection app)';
 const TMP = process.env.HISTORY_TMP || '/tmp/card-binder-archive';
@@ -56,6 +59,7 @@ const live = new Map(); // productId -> [[sub, cents]]
 for (const game of Object.keys(GAMES)) {
   const f = JSON.parse(await readFile(`${OUT}/${game}.json`, 'utf8'));
   for (const [pid, , groupId] of f.cards) pidGroup.set(pid, `${game}/${groupId}`);
+  for (const [pid, , groupId] of f.sealed ?? []) pidGroup.set(pid, `${game}/${groupId}`);
   for (const [pid, rows] of Object.entries(f.prices)) {
     live.set(Number(pid), rows.map(([sub, market, , mid]) => [sub, cents({ marketPrice: market, midPrice: mid })]).filter((r) => r[1] != null));
   }
@@ -74,12 +78,14 @@ const put = (day, pid, sub, c) => {
 };
 
 let index = null;
+const dayVersion = new Map(); // day -> HISTORY_VERSION it was fetched with
 if (SITE !== '/') {
   index = await get(`${SITE}history/index.json?t=${Date.now()}`);
 } else {
   console.warn('PAGES_URL not set: starting history from scratch.');
 }
 if (index) {
+  for (const [iso, v] of Object.entries(index.dayVersion ?? {})) dayVersion.set(dayNum(iso), v);
   console.log(`Loading ${index.files.length} published history files…`);
   const files = [...index.files];
   const workers = Array.from({ length: 8 }, async () => {
@@ -106,11 +112,14 @@ for (const [pid, rows] of live) if (pidGroup.has(pid) && rows.some(([, c]) => c 
 
 // ---- 3. Add today's prices from the live data
 for (const [pid, rows] of live) if (tracked.has(pid)) for (const [sub, c] of rows) put(today, pid, sub, c);
+dayVersion.set(today, HISTORY_VERSION);
 
 // ---- 4. Fill in missing past days from TCGCSV's daily archives (each archive is downloaded once, ever)
 const have = new Set(columns.keys());
 const wanted = [];
-for (let n = dayNum(FIRST_DAY); n < today; n++) if (keepDay(n) && !have.has(n)) wanted.push(n);
+for (let n = dayNum(FIRST_DAY); n < today; n++) if (keepDay(n) && (!have.has(n) || (dayVersion.get(n) ?? 1) < HISTORY_VERSION)) wanted.push(n);
+const refills = wanted.filter((n) => have.has(n)).length;
+if (refills) console.log(`${refills} day(s) will be fetched again to add newly covered products (history version ${HISTORY_VERSION}).`);
 // Newest days first, so Day/Week/Month charts fill in before the older weekly points.
 const batch = wanted.slice().reverse().slice(0, MAX_ARCHIVES);
 console.log(`${wanted.length} archive day(s) missing, fetching ${batch.length} this run.`);
@@ -154,6 +163,7 @@ for (const n of batch) {
       }
     }
     fetched++;
+    dayVersion.set(n, HISTORY_VERSION);
     if (fetched % 20 === 0) console.log(`…${fetched}/${batch.length} archives (${iso})`);
   } catch (e) {
     console.warn(`Skipping ${iso}: ${e.message}`);
@@ -187,7 +197,8 @@ for (const [key, s] of byGroup) {
 }
 const files = [...byGroup.keys()].sort();
 const left = wanted.length - fetched - notInArchive;
-await writeFile(`${OUT}/history/index.json`, JSON.stringify({ updated: isoOf(today), days: days.map(isoOf), files, left }));
+await writeFile(`${OUT}/history/index.json`, JSON.stringify({ updated: isoOf(today), days: days.map(isoOf), files, left, version: HISTORY_VERSION,
+  dayVersion: Object.fromEntries(days.map((d) => [isoOf(d), dayVersion.get(d) ?? 1])) }));
 console.log(`History: ${days.length} dates (${isoOf(days[0] ?? today)} to ${isoOf(today)}), ${tracked.size} cards, ${files.length} sets, ${(bytes / 1e6).toFixed(1)} MB.`);
 if (left > 0) console.log(`${left} older day(s) still to fill in; the next runs will continue.`);
 else console.log(`History is complete${notInArchive ? ` (${notInArchive} day(s) aren't in TCGCSV's archive)` : ''}.`);
