@@ -6,7 +6,7 @@ on:
   workflow_dispatch: # lets you press "Run workflow" by hand
 
 permissions:
-  contents: read
+  contents: write # only used once a month by the keep-alive step below
   pages: write
   id-token: write
 
@@ -32,6 +32,20 @@ jobs:
         env:
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
           NODE_OPTIONS: --max-old-space-size=6144
+      - name: Keep the daily schedule switched on
+        # GitHub pauses scheduled jobs in repositories with no changes for 60 days.
+        # On the 1st of each month this records the date in keepalive.txt, which counts as a change.
+        run: |
+          if [ "$(date -u +%d)" = "01" ]; then
+            date -u +%Y-%m-%dT%H:%M:%SZ > keepalive.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keepalive.txt
+            git commit -m "Keep daily price schedule active" || true
+            git push || echo "Keep-alive push failed (check Settings > Actions > Workflow permissions)."
+          fi
+      - name: Add web pages (privacy policy, terms of use)
+        run: if [ -d site ]; then cp -r site/. public/; fi
       - uses: actions/upload-pages-artifact@v5
         with:
           path: public
