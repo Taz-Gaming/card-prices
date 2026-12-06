@@ -12,14 +12,14 @@ import { execFileSync } from 'node:child_process';
 
 const OUT = process.argv[2] || 'public';
 const SITE = (process.env.PAGES_URL || '').replace(/\/?$/, '/');
-const GAMES = { pokemon: 3, onepiece: 68, magic: 1 };
+const GAMES = { pokemon: 3, onepiece: 68, magic: 1, yugioh: 2, lorcana: 71, naruto: 93 };
 const RECENT_DAYS = 35;
 const MIN_PRICE = 0.5;
 const FIRST_DAY = '2024-02-08';
 const MAX_ARCHIVES = Number(process.env.MAX_ARCHIVES || 400);
 // Bump when the history starts covering new products, so older days are fetched again to fill them in.
-// 2 = sealed products added.
-const HISTORY_VERSION = 2; // per run, so a long backfill can span runs
+// 2 = sealed products added. 3 = Yu-Gi-Oh!, Lorcana and Naruto added.
+const HISTORY_VERSION = 3; // per run, so a long backfill can span runs
 const ARCHIVE_BASE = process.env.ARCHIVE_BASE || 'https://tcgcsv.com/archive/tcgplayer/';
 const UA = 'CardBinderPriceSync/1.0 (personal collection app)';
 const TMP = process.env.HISTORY_TMP || '/tmp/card-binder-archive';
