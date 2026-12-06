@@ -34,6 +34,22 @@ async function get(url, asText = false) {
 }
 
 const ext = (p, key) => p.extendedData?.find((x) => x.name === key)?.value ?? '';
+// Yu-Gi-Oh! card type as one letter (for the app's frame colours and Monster/Spell/Trap filters):
+// N normal, E effect, F fusion, R ritual, Y synchro, X xyz, L link, P pendulum, S spell, T trap.
+function ygoType(t) {
+  if (!t) return '';
+  if (/spell/i.test(t)) return 'S';
+  if (/trap/i.test(t)) return 'T';
+  if (/link/i.test(t)) return 'L';
+  if (/xyz/i.test(t)) return 'X';
+  if (/synchro/i.test(t)) return 'Y';
+  if (/fusion/i.test(t)) return 'F';
+  if (/ritual/i.test(t)) return 'R';
+  if (/pendulum/i.test(t)) return 'P';
+  if (/normal/i.test(t)) return 'N';
+  if (/monster|effect/i.test(t)) return 'E';
+  return '';
+}
 const money = (n) => (typeof n === 'number' && isFinite(n) ? Math.round(n * 100) / 100 : null);
 
 async function syncGame(game, categoryId) {
@@ -51,7 +67,10 @@ async function syncGame(game, categoryId) {
         const rarity = ext(p, 'Rarity');
         keep.add(p.productId);
         if (!number && !rarity) sealed.push([p.productId, p.name, g.groupId]);
-        else cards.push([p.productId, p.name, g.groupId, number, rarity]);
+        else {
+          const type = game === 'yugioh' ? ygoType(ext(p, 'Card Type')) : '';
+          cards.push(type ? [p.productId, p.name, g.groupId, number, rarity, type] : [p.productId, p.name, g.groupId, number, rarity]);
+        }
       }
       if (keep.size) {
         sets.push([g.groupId, g.name, g.abbreviation || '', (g.publishedOn || '').slice(0, 10)]);
