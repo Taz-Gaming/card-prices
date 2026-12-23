@@ -39,6 +39,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Card art fingerprints (for the camera scanner)
+        timeout-minutes: 120
         # Adds up to 40,000 new cards a day; the first fill-in of every game takes about a week.
         run: |
           pip install --quiet tensorflow-cpu numpy pillow

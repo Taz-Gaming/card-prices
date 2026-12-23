@@ -41,7 +41,9 @@ def fetch(pid):
         img.load()
         if img.width < 60 or img.height < 60:
             return pid, None
-        return pid, img.convert('RGB')
+        img = img.convert('RGB')
+        img.thumbnail((320, 448))  # big official pictures (One Piece) would fill the runner's memory
+        return pid, img
     except Exception:
         return pid, None
 
@@ -258,11 +260,19 @@ def main():
         for g in games:
             ids = [p for p in want[g] if p not in held]
             train_ids += list(rng.choice(ids, size=min(len(ids), args.train), replace=False))
-        got = fetch_many(train_ids)
         base = base_model()
-        clean = run_keras(base, [prepare(im) for _, im in got])
-        views = [run_keras(base, [prepare(jitter(im, rng)) for _, im in got]) for _ in range(2)]
-        print(f'Training on {len(got)} cards ({time.time() - t0:.0f}s to prepare)')
+        # Pictures are fetched and turned into features 512 at a time, so only the features stay in memory.
+        clean, views, n = [], [[], []], 0
+        for i in range(0, len(train_ids), 512):
+            got = fetch_many(train_ids[i:i + 512])
+            n += len(got)
+            clean.append(run_keras(base, [prepare(im) for _, im in got]))
+            for v in views:
+                v.append(run_keras(base, [prepare(jitter(im, rng)) for _, im in got]))
+            del got
+        clean = np.concatenate(clean).astype(np.float32)
+        views = [np.concatenate(v).astype(np.float32) for v in views]
+        print(f'Training on {n} cards ({time.time() - t0:.0f}s to prepare)')
         dense = train_head(clean, views, rng)
         to_tflite(final_model(base, dense), model_path)
         print(f'Model ready ({os.path.getsize(model_path) / 1e6:.1f} MB, {time.time() - t0:.0f}s)')
