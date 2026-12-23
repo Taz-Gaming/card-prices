@@ -5,7 +5,9 @@
 // with alternate arts told apart by TCGplayer's "(Parallel)" style labels. The community card database at
 // optcgapi.com supplies each card's official image id (OP01-001, OP01-001_p1, ...).
 //
-// Writes <out>/onepiece-images.json: { url: 'https://…/{id}.png', map: { "<tcgplayer id>": "<image id>" } }
+// Newer cards that the community database doesn't have yet are read from Bandai's card list pages.
+//
+// Adds to <out>/onepiece.json: img: { url: 'https://…/{id}.png', map: { "<tcgplayer id>": "<image id>" } }
 
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -39,6 +41,26 @@ function parse(name) {
   return { base, tags: tags.map((t) => t.replace(/[^a-z0-9]/g, '')).sort().join('|') };
 }
 
+// Every card picture on Bandai's English card list: number -> image ids (OP17-119, OP17-119_p1, …).
+async function bandaiList() {
+  const out = new Map();
+  const home = await (await fetch('https://en.onepiece-cardgame.com/cardlist/', { headers: { 'User-Agent': UA } })).text();
+  const series = [...new Set([...home.matchAll(/<option[^>]*value="(\d{6})"/g)].map((m) => m[1]))];
+  const add = (html) => {
+    for (const m of html.matchAll(/data-src="[^"]*cardlist\/card\/(([A-Z0-9]+-[A-Z0-9]+)(?:_[a-z0-9]+)?)\.png[^"]*"/g)) {
+      if (!out.has(m[2])) out.set(m[2], new Set());
+      out.get(m[2]).add(m[1]);
+    }
+  };
+  add(home);
+  for (const id of series) {
+    await new Promise((r) => setTimeout(r, 400)); // gentle: one page at a time
+    try { add(await (await fetch(`https://en.onepiece-cardgame.com/cardlist/?series=${id}`, { headers: { 'User-Agent': UA } })).text()); } catch {}
+  }
+  console.log(`Bandai card list: ${series.length} series, ${out.size} card numbers`);
+  return out;
+}
+
 async function main() {
   const data = JSON.parse(await readFile(`${OUT}/onepiece.json`, 'utf8'));
   const cards = data.cards ?? [];
@@ -48,7 +70,9 @@ async function main() {
     catch (e) { console.log(`optcgapi ${ep}: ${e.message}`); }
   }
   console.log(`optcgapi entries: ${lists.length}`);
-  if (!lists.length) throw new Error('No official image ids found');
+  let bandai = new Map();
+  try { bandai = await bandaiList(); } catch (e) { console.log('Bandai card list skipped:', e.message); }
+  if (!lists.length && !bandai.size) throw new Error('No official image ids found');
 
   // Official image id for each (number, name) pair.
   const byKey = new Map();
@@ -84,9 +108,12 @@ async function main() {
     let id = byKey.get(`${num}#${base}#${tags}`);
     if (id) exact++;
     else {
-      // Only one official picture for this number and the TCGplayer card isn't an alternate: safe to use.
-      const ids = byNum.get(num);
-      if (ids && ids.size === 1 && !tags) { id = [...ids][0]; single++; }
+      // Not in the community database: use Bandai's list when the choice is clear. A plain card gets the
+      // plain picture; an alternate art only when Bandai has exactly one alternate for that number.
+      const ids = new Set([...(byNum.get(num) ?? []), ...(bandai.get(num) ?? [])]);
+      const plain = [...ids].filter((x) => x === num), alts = [...ids].filter((x) => x !== num);
+      if (!tags && plain.length) { id = plain[0]; single++; }
+      else if (tags && alts.length === 1) { id = alts[0]; single++; }
     }
     if (id) map[pid] = id;
     else { miss++; if (misses.length < 25) misses.push(`${num} ${name}`); }
@@ -94,11 +121,17 @@ async function main() {
   // Spot-check a few matched pictures really exist.
   const sample = Object.values(map).filter((_, i) => i % Math.max(1, Math.floor(Object.keys(map).length / 8)) === 0).slice(0, 8);
   let okCount = 0;
-  for (const id of sample) if (await works(url.replace('{id}', id))) okCount++;
-  console.log(`One Piece cards: ${cards.length}; matched ${exact} by name, ${single} by number only; ${miss} left on TCGplayer pictures`);
+  for (const id of sample) {
+    if (await works(url.replace('{id}', id))) okCount++;
+    const r = await fetch(url.replace('{id}', id), { method: 'HEAD', headers: { 'User-Agent': UA } }).catch(() => null);
+    if (r) console.log(`  ${id}: ${r.headers.get('content-length') ?? '?'} bytes`);
+  }
+  console.log(`One Piece cards: ${cards.length}; matched ${exact} by name, ${single} by number; ${miss} left on TCGplayer pictures`);
   console.log(`Spot check: ${okCount}/${sample.length} official pictures load`);
   console.log('Some unmatched:', misses.join(' · '));
-  await writeFile(`${OUT}/onepiece-images.json`, JSON.stringify({ url, updated: new Date().toISOString(), map }));
+  data.img = { url, map };
+  await writeFile(`${OUT}/onepiece.json`, JSON.stringify(data));
+  console.log(`Saved ${Object.keys(map).length} clean pictures into onepiece.json`);
 }
 
 main().catch((e) => { console.error('One Piece pictures skipped:', e.message); process.exit(0); });

@@ -13,8 +13,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - name: Probe Bandai card list
-        run: node probe.mjs
       - name: Download One Piece card list
         run: node sync.mjs public
         env:
@@ -22,4 +20,4 @@ jobs:
       - name: Match One Piece pictures
         run: |
           node opimages.mjs public
-          node -e "const d=require('./public/onepiece.json'),m=require('./public/onepiece-images.json').map;const by={};for(const c of d.cards){const s=String(c[3]).split('-')[0];by[s]=by[s]||[0,0];by[s][0]++;if(m[c[0]])by[s][1]++;}console.log(Object.entries(by).sort().map(([k,[a,b]])=>k+' '+b+'/'+a).join('  '))"
+          node -e "const d=require('./public/onepiece.json'),m=d.img.map;const by={};for(const c of d.cards){const s=String(c[3]).split('-')[0];by[s]=by[s]||[0,0];by[s][0]++;if(m[c[0]])by[s][1]++;}console.log(Object.entries(by).sort().map(([k,[a,b]])=>k+' '+b+'/'+a).join('  '))"
