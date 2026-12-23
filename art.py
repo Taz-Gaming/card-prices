@@ -27,9 +27,14 @@ UA = 'CardBinderArt/1.0 (personal collection app)'
 
 # ---------- pictures ----------
 
+# Clean pictures some games use instead of TCGplayer's (One Piece: Bandai's official card list, without
+# the SAMPLE stamp). Filled in by main() from each game's file: product id -> picture address.
+CLEAN = {}
+
+
 def fetch(pid):
     try:
-        req = urllib.request.Request(IMG.format(pid), headers={'User-Agent': UA})
+        req = urllib.request.Request(CLEAN.get(pid) or IMG.format(pid), headers={'User-Agent': UA})
         with urllib.request.urlopen(req, timeout=20) as r:
             data = r.read()
         img = Image.open(io.BytesIO(data))
@@ -214,7 +219,13 @@ def main():
     meta = json.load(open(os.path.join(args.out, 'meta.json')))
     games = [g for g in (args.games.split(',') if args.games else meta['games'].keys()) if g in meta['games'] and meta['games'][g].get('cards', 1) > 0]
     games.sort(key=lambda g: meta['games'][g].get('cards', 0))  # small games first, so they finish on day one
-    cards = {g: json.load(open(os.path.join(args.out, f'{g}.json'))).get('cards', []) for g in games}
+    files = {g: json.load(open(os.path.join(args.out, f'{g}.json'))) for g in games}
+    cards = {g: files[g].get('cards', []) for g in games}
+    for g in games:
+        img = files[g].get('img')
+        if img:
+            for pid, iid in img['map'].items():
+                CLEAN[int(pid)] = img['url'].replace('{id}', iid)
     want = {g: [c[0] for c in cards[g]] for g in games}
 
     prev_meta = None
@@ -261,7 +272,12 @@ def main():
             elif prev_meta.get('games', {}).get(g, {}).get('count'):
                 raise RuntimeError(f"Couldn't download yesterday's {g} fingerprints")
         live = set(want[g])
-        keep = np.array([p in live for p in pids], dtype=bool)
+        # Cards that now have a clean picture but were fingerprinted from the stamped one get redone.
+        done_clean = set()
+        if not fresh and any(p in CLEAN for p in want[g]):
+            b = get_previous(pages + f'art/{g}.clean')
+            if b: done_clean = set(np.frombuffer(b, dtype='<i4').tolist())
+        keep = np.array([p in live and (p not in CLEAN or p in done_clean) for p in pids], dtype=bool)
         pids, codes = pids[keep], codes[keep]
         have = set(pids.tolist())
         todo = [p for p in want[g] if p not in have][:max(0, budget)]
@@ -277,6 +293,8 @@ def main():
             pids = np.concatenate([pids, np.array(new_p, np.int32)])
             codes = np.concatenate([codes] + new_c)
         write_index(os.path.join(art_dir, f'{g}.bin'), pids, codes)
+        if any(p in CLEAN for p in want[g]):
+            np.array([p for p in pids.tolist() if p in CLEAN], dtype='<i4').tofile(os.path.join(art_dir, f'{g}.clean'))
         out_meta['games'][g] = {'count': int(len(pids)), 'of': len(want[g]), 'bytes': 6 + len(pids) * (4 + DIM)}
         print(f'{g}: {len(pids)}/{len(want[g])} cards fingerprinted (+{len(new_p)} in {time.time() - t0:.0f}s)')
 
@@ -322,7 +340,7 @@ def keep_previous(out):
     if not raw:
         return
     m = json.loads(raw)
-    for name in ['model.tflite'] + [f'{g}.bin' for g in m.get('games', {})]:
+    for name in ['model.tflite'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})]:
         b = get_previous(pages + 'art/' + name)
         if b: open(os.path.join(art_dir, name), 'wb').write(b)
     open(os.path.join(art_dir, 'meta.json'), 'wb').write(raw)

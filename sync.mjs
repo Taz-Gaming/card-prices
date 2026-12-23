@@ -5,7 +5,9 @@
 
 import { mkdir, writeFile } from 'node:fs/promises';
 
-const GAMES = { pokemon: 3, onepiece: 68, magic: 1, yugioh: 2, lorcana: 71, naruto: 93 }; // TCGplayer category ids
+const ALL_GAMES = { pokemon: 3, onepiece: 68, magic: 1, yugioh: 2, lorcana: 71, naruto: 93 }; // TCGplayer category ids
+// ONLY_GAMES=onepiece,lorcana limits a run to some games (for testing).
+const GAMES = Object.fromEntries(Object.entries(ALL_GAMES).filter(([g]) => !process.env.ONLY_GAMES || process.env.ONLY_GAMES.split(',').includes(g)));
 const BASE = 'https://tcgcsv.com/tcgplayer';
 const UA = 'CardBinderPriceSync/1.0 (personal collection app)';
 const OUT = process.argv[2] || 'public';
