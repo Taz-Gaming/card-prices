@@ -32,6 +32,17 @@ jobs:
         env:
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
           NODE_OPTIONS: --max-old-space-size=6144
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Card art fingerprints (for the camera scanner)
+        # Adds up to 40,000 new cards a day; the first fill-in of every game takes about a week.
+        run: |
+          pip install --quiet tensorflow-cpu numpy pillow
+          python art.py public --cap 40000
+        env:
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        continue-on-error: true
       - name: Keep the daily schedule switched on
         # GitHub pauses scheduled jobs in repositories with no changes for 60 days.
         # On the 1st of each month this records the date in keepalive.txt, which counts as a change.
