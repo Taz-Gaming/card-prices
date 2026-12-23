@@ -102,5 +102,5 @@ for (const [game, id] of Object.entries(GAMES)) {
 }
 
 await writeFile(`${OUT}/meta.json`, JSON.stringify(meta, null, 2));
-await writeFile(`${OUT}/index.html`, `<!doctype html><meta charset="utf-8"><title>Card Binder prices</title><p>Card Binder price data. Last updated ${updated}. TCGplayer prices via tcgcsv.com.</p>`);
+await writeFile(`${OUT}/index.html`, `<!doctype html><meta charset="utf-8"><title>Completist prices</title><p>Completist price data. Last updated ${updated}. TCGplayer prices via tcgcsv.com.</p>`);
 console.log(`Done with ${requests} requests.`);
