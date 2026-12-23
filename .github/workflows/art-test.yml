@@ -1,0 +1,21 @@
+name: Art fingerprint test
+
+on:
+  push:
+    branches: [art-test]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Download One Piece card list
+        run: node sync.mjs public
+        env:
+          ONLY_GAMES: onepiece
+      - name: Match One Piece pictures
+        run: node opimages.mjs public && ls -la public && head -c 600 public/onepiece-images.json
