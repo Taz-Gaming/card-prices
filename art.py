@@ -12,7 +12,7 @@
 #
 # Usage: python art.py <public dir> [--games a,b] [--cap N] [--selftest N] [--retrain]
 
-import argparse, io, json, os, re, struct, time, urllib.request
+import argparse, io, json, os, re, struct, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -33,10 +33,21 @@ CLEAN = {}
 
 
 def fetch(pid):
+    data = None
+    for attempt in range(3):  # busy servers sometimes refuse; only a real "not found" counts as no picture
+        try:
+            req = urllib.request.Request(CLEAN.get(pid) or IMG.format(pid), headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = r.read()
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404, 410): return pid, None
+            time.sleep(1.5 * (attempt + 1))
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))
+    if data is None:
+        return pid, None
     try:
-        req = urllib.request.Request(CLEAN.get(pid) or IMG.format(pid), headers={'User-Agent': UA})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = r.read()
         img = Image.open(io.BytesIO(data))
         img.load()
         if img.width < 60 or img.height < 60:
@@ -300,8 +311,14 @@ def main():
         b = get_previous(pages + f'art/{g}.nopic') if not fresh else None
         if b: nopic = set(np.frombuffer(b, dtype='<i4').tolist())
         by_num, by_name = {}, {}
+        def num_of(c):
+            n = str(c[3] or '').strip().lower()
+            if not n:
+                m = re.search(r'\b([a-z]*\d+/[a-z]*\d+)\b', str(c[1]).lower())
+                n = m.group(1) if m else ''
+            return n
         for c in cards[g]:
-            num = str(c[3] or '').strip().lower()
+            num = num_of(c)
             if not num: continue
             by_num.setdefault((c[2], num), []).append(c[0])
             by_name.setdefault((num, card_base(c[1])), []).append(c[0])
@@ -309,7 +326,7 @@ def main():
         def sibling(pid):
             c = info.get(pid)
             if not c: return None
-            num = str(c[3] or '').strip().lower()
+            num = num_of(c)
             base = card_base(c[1])
             for cand in by_num.get((c[2], num), []) + by_name.get((num, base), []):
                 if cand != pid and cand not in nopic: return cand
@@ -325,7 +342,9 @@ def main():
         keep = np.array([p in live and (p not in CLEAN or p in done_clean) for p in pids], dtype=bool)
         pids, codes = pids[keep], codes[keep]
         have = set(pids.tolist())
+        # Cards that had no picture last time are tried again too (a picture may have been added since).
         todo = [p for p in want[g] if p not in have and p not in stuck][:max(0, budget)]
+        todo += [p for p in want[g] if p in stuck and p not in have][:2000]
         t0 = time.time()
         new_p, new_c = [], []
         for i in range(0, len(todo), 512):
@@ -349,7 +368,7 @@ def main():
         if subs:
             img = files[g].setdefault('img', {'url': '', 'map': {}})
             for pid, url in subs.items(): img['map'][str(pid)] = url
-            json.dump(files[g], open(os.path.join(args.out, f'{g}.json'), 'w'), separators=(',', ':'))
+            json.dump(files[g], open(os.path.join(args.out, f'{g}.json'), 'w', encoding='utf-8'), separators=(',', ':'), ensure_ascii=False)
             print(f'  {len(subs)} cards without a TCGplayer picture use a matching card\'s picture')
         if any(p in CLEAN for p in want[g]):
             np.array([p for p in pids.tolist() if p in CLEAN], dtype='<i4').tofile(os.path.join(art_dir, f'{g}.clean'))
