@@ -12,7 +12,7 @@
 #
 # Usage: python art.py <public dir> [--games a,b] [--cap N] [--selftest N] [--retrain]
 
-import argparse, io, json, os, struct, time, urllib.request
+import argparse, io, json, os, re, struct, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -75,6 +75,13 @@ def jitter(img, rng):
     img = img.filter(ImageFilter.GaussianBlur(rng.uniform(0, 1.2)))
     b = io.BytesIO(); img.save(b, 'JPEG', quality=int(rng.uniform(35, 75))); b.seek(0)
     return Image.open(b)
+
+
+def card_base(name):
+    # "Ampharos - 029/086 (Cosmos Holo)" -> "ampharos": drops the printing label and a repeated card number.
+    n = re.sub(r'\([^)]*\)', '', str(name).lower())
+    n = re.sub(r'\s-\s*[a-z0-9]*\d+/\d+', '', n)
+    return re.sub(r'[^a-z0-9]', '', n)
 
 
 # ---------- model ----------
@@ -277,14 +284,49 @@ def main():
         if not fresh and any(p in CLEAN for p in want[g]):
             b = get_previous(pages + f'art/{g}.clean')
             if b: done_clean = set(np.frombuffer(b, dtype='<i4').tolist())
+        # Cards with no TCGplayer picture (often special printings like Cosmos holos or jumbo cards): show and
+        # fingerprint the picture of the same card number in the same set, or the same card elsewhere.
+        nopic = set()
+        b = get_previous(pages + f'art/{g}.nopic') if not fresh else None
+        if b: nopic = set(np.frombuffer(b, dtype='<i4').tolist())
+        by_num, by_name = {}, {}
+        for c in cards[g]:
+            num = str(c[3] or '').strip().lower()
+            if not num: continue
+            by_num.setdefault((c[2], num), []).append(c[0])
+            by_name.setdefault((num, card_base(c[1])), []).append(c[0])
+        info = {c[0]: c for c in cards[g]}
+        def sibling(pid):
+            c = info.get(pid)
+            if not c: return None
+            num = str(c[3] or '').strip().lower()
+            base = card_base(c[1])
+            for cand in by_num.get((c[2], num), []) + by_name.get((num, base), []):
+                if cand != pid and cand not in nopic: return cand
+            return None
+        subs = {}
+        def use_sibling(pid):
+            sib = sibling(pid)
+            if sib is None: return False
+            subs[pid] = CLEAN.get(sib) or IMG.format(sib)
+            CLEAN[pid] = subs[pid]
+            return True
+        stuck = set(p for p in nopic if p in live and not use_sibling(p))
         keep = np.array([p in live and (p not in CLEAN or p in done_clean) for p in pids], dtype=bool)
         pids, codes = pids[keep], codes[keep]
         have = set(pids.tolist())
-        todo = [p for p in want[g] if p not in have][:max(0, budget)]
+        todo = [p for p in want[g] if p not in have and p not in stuck][:max(0, budget)]
         t0 = time.time()
         new_p, new_c = [], []
         for i in range(0, len(todo), 512):
-            got = fetch_many(todo[i:i + 512])
+            chunk = todo[i:i + 512]
+            got = fetch_many(chunk)
+            ok = set(p for p, _ in got)
+            missing = [p for p in chunk if p not in ok and p not in subs]
+            if missing:
+                nopic.update(missing)
+                retry = [p for p in missing if use_sibling(p)]
+                got += fetch_many(retry)
             if got:
                 new_p += [p for p, _ in got]
                 new_c.append(to_codes(model([prepare(im) for _, im in got])))
@@ -293,6 +335,12 @@ def main():
             pids = np.concatenate([pids, np.array(new_p, np.int32)])
             codes = np.concatenate([codes] + new_c)
         write_index(os.path.join(art_dir, f'{g}.bin'), pids, codes)
+        np.array(sorted(p for p in nopic if p in live), dtype='<i4').tofile(os.path.join(art_dir, f'{g}.nopic'))
+        if subs:
+            img = files[g].setdefault('img', {'url': '', 'map': {}})
+            for pid, url in subs.items(): img['map'][str(pid)] = url
+            json.dump(files[g], open(os.path.join(args.out, f'{g}.json'), 'w'), separators=(',', ':'))
+            print(f'  {len(subs)} cards without a TCGplayer picture use a matching card\'s picture')
         if any(p in CLEAN for p in want[g]):
             np.array([p for p in pids.tolist() if p in CLEAN], dtype='<i4').tofile(os.path.join(art_dir, f'{g}.clean'))
         out_meta['games'][g] = {'count': int(len(pids)), 'of': len(want[g]), 'bytes': 6 + len(pids) * (4 + DIM)}
@@ -340,7 +388,7 @@ def keep_previous(out):
     if not raw:
         return
     m = json.loads(raw)
-    for name in ['model.tflite'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})]:
+    for name in ['model.tflite'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})] + [f'{g}.nopic' for g in m.get('games', {})]:
         b = get_previous(pages + 'art/' + name)
         if b: open(os.path.join(art_dir, name), 'wb').write(b)
     open(os.path.join(art_dir, 'meta.json'), 'wb').write(raw)
