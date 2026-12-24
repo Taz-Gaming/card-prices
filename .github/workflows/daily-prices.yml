@@ -38,12 +38,16 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Make room for the picture model
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        continue-on-error: true
       - name: Card art fingerprints (for the camera scanner)
-        timeout-minutes: 120
+        timeout-minutes: 150
         # Adds up to 40,000 new cards a day; the first fill-in of every game takes about a week.
         run: |
-          pip install --quiet tensorflow-cpu numpy pillow
-          python art.py public --cap 40000
+          pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet litert-torch numpy pillow
+          python art.py public --cap 40000 --selftest 60
         env:
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         continue-on-error: true

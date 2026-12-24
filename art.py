@@ -1,12 +1,14 @@
 # Card art fingerprints for Card Binder's camera scanner.
 #
-# For every card in a game, this downloads the card's picture and turns it into a compact 128-number
-# "fingerprint" with a small image model. The phone runs the very same model file (model.tflite) on the
-# camera picture and finds the closest fingerprints, all offline.
+# For every card in a game, this downloads the card's picture and turns it into a "fingerprint" with an
+# image model. The phone runs the very same model file (model.tflite) on the camera picture and finds the
+# closest fingerprints, all offline.
 #
-# The model is MobileNetV2 (ImageNet) plus a final layer trained here to ignore what phone photos get
-# wrong (tilt, glare, blur, imperfect cropping) while keeping what tells cards apart. It's trained once,
-# then kept: fingerprints made with different models can't be compared. Each daily run only adds new
+# The model is DINOv2 (small), which recognises the same picture in real phone photos (glare, tilt,
+# table around the card) far better than the earlier MobileNetV2 one did: tested on real scans, Dec 2026.
+# A fingerprint has two parts: 128 numbers for a quick first pass over every card, then 768 numbers to
+# rank the closest few hundred exactly. It's set up once, then kept: fingerprints made with different
+# models can't be compared. Each daily run only adds new
 # cards (up to a cap, so the first fill-in is spread over a few days). Previous files are read back from
 # the live site.
 #
@@ -18,9 +20,11 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
 
-DIM = 128             # fingerprint length
-SIZE = 224            # model input size (square, RGB, values -1..1)
-VERSION = 3           # bump if the model, the picture preparation or the format changes (forces a rebuild)
+PROJ, FULL = 128, 768  # quick-pass part, exact part
+DIM = PROJ + FULL       # fingerprint length (int8 each)
+COARSE = 64             # numbers the phone's quick pass uses (the most telling ones come first)
+SIZE = 224              # model input size (square, RGB, values -1..1)
+VERSION = 4           # bump if the model, the picture preparation or the format changes (forces a rebuild)
 IMG = 'https://tcgplayer-cdn.tcgplayer.com/product/{}_200w.jpg'
 UA = 'CardBinderArt/1.0 (personal collection app)'
 
@@ -99,95 +103,60 @@ def card_base(name):
 
 # ---------- model ----------
 
-def base_model():
-    # MobileNetV2 picture features, kept with a rough 2x2 layout (plus the overall average) so the model
-    # knows where things are on the card, not just what's in it: 1280 + 4 x 1280 = 6400 numbers.
-    import tensorflow as tf
-    L = tf.keras.layers
-    m = tf.keras.applications.MobileNetV2(input_shape=(SIZE, SIZE, 3), include_top=False, weights='imagenet')
-    x = m.output  # 7 x 7 x 1280
-    g = L.GlobalAveragePooling2D()(x)
-    grid = L.Flatten()(L.AveragePooling2D(pool_size=4, strides=3)(x))
-    return tf.keras.Model(m.input, L.Concatenate()([g, grid]))
+MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+_dino = None
 
 
-def run_keras(model, arrays, bs=64):
-    out = []
-    for i in range(0, len(arrays), bs):
-        out.append(model(np.stack(arrays[i:i + bs]), training=False).numpy())
-    return np.concatenate(out) if out else np.zeros((0, model.output_shape[-1]), np.float32)
+def dino():
+    global _dino
+    if _dino is None:
+        import torch
+        torch.set_num_threads(os.cpu_count() or 4)
+        _dino = torch.hub.load('facebookresearch/dinov2', 'dinov2_vits14').eval()
+    return _dino
 
 
-def train_head(feats_clean, feats_views, rng):
-    # Start from a whitened projection, then teach it that a photo and the scan of the same card belong
-    # together and different cards don't (contrastive learning on the in-batch cards).
-    import tensorflow as tf
-    mean = feats_clean.mean(0)
-    u, s, vt = np.linalg.svd(feats_clean - mean, full_matrices=False)
-    W0 = (vt[:DIM].T / np.sqrt(s[:DIM] / np.sqrt(len(feats_clean)) + 1e-3)).astype(np.float32)
-    b0 = (-(mean @ W0)).astype(np.float32)
-    dense = tf.keras.layers.Dense(DIM)
-    dense.build((None, feats_clean.shape[1]))
-    dense.set_weights([W0, b0])
-    opt = tf.keras.optimizers.Adam(5e-4)
-    n = len(feats_clean)
-    A = tf.constant(feats_clean); V = [tf.constant(v) for v in feats_views]
-    temp = 0.05
-    for epoch in range(40):
-        order = rng.permutation(n)
-        total = 0.0
-        for i in range(0, n - 255, 256):
-            idx = order[i:i + 256]
-            v = V[rng.integers(len(V))]
-            with tf.GradientTape() as tape:
-                a = tf.math.l2_normalize(dense(tf.gather(A, idx)), 1)
-                p = tf.math.l2_normalize(dense(tf.gather(v, idx)), 1)
-                logits = tf.matmul(p, a, transpose_b=True) / temp
-                labels = tf.range(len(idx))
-                loss = tf.reduce_mean(tf.keras.losses.sparse_categorical_crossentropy(labels, logits, from_logits=True)) \
-                     + tf.reduce_mean(tf.keras.losses.sparse_categorical_crossentropy(labels, tf.transpose(logits), from_logits=True))
-            g = tape.gradient(loss, dense.trainable_variables)
-            opt.apply_gradients(zip(g, dense.trainable_variables))
-            total += float(loss)
-        if epoch % 10 == 9:
-            print(f'  training round {epoch + 1}: loss {total / max(1, n // 256):.3f}')
-    return dense
+def phone_model(W):
+    # The phone's model: picture (1 x 224 x 224 x 3, values -1..1) -> [quick part (128), exact part (768)],
+    # each scaled to length 1. W turns DINOv2's 768 numbers into the 128 quick-pass ones.
+    import torch
+    d = dino()
+    Wt = torch.tensor(np.asarray(W, np.float32))
+    m = torch.tensor(MEAN).view(1, 3, 1, 1); sd = torch.tensor(STD).view(1, 3, 1, 1)
+
+    class Phone(torch.nn.Module):
+        def forward(self, x):
+            x = ((x + 1) / 2).permute(0, 3, 1, 2)
+            o = d.forward_features((x - m) / sd)
+            f = torch.cat([o['x_norm_clstoken'], o['x_norm_patchtokens'].mean(1)], 1)
+            p = f @ Wt
+            return torch.cat([p / torch.linalg.norm(p, dim=1, keepdim=True), f / torch.linalg.norm(f, dim=1, keepdim=True)], 1)
+    return Phone().eval()
 
 
-def final_model(base, dense):
-    import tensorflow as tf
-    x = dense(base.output)
-    x = tf.keras.layers.UnitNormalization()(x)
-    return tf.keras.Model(base.input, x)
-
-
-def to_tflite(model, path):
-    import tensorflow as tf
-    open(path, 'wb').write(tf.lite.TFLiteConverter.from_keras_model(model).convert())
-
-
-class Lite:
-    # Runs model.tflite, exactly like the phone does.
-    def __init__(self, path):
-        import tensorflow as tf
-        self.it = tf.lite.Interpreter(model_path=path, num_threads=os.cpu_count())
-        self.it.allocate_tensors()
-
-    def __call__(self, arrays):
-        if not arrays:
-            return np.zeros((0, DIM), np.float32)
+def embedder(net):
+    import torch
+    def run(arrays, bs=32):
         out = []
-        for i in range(0, len(arrays), 32):
-            batch = np.stack(arrays[i:i + 32])
-            inp = self.it.get_input_details()[0]
-            if tuple(inp['shape']) != batch.shape:
-                self.it.resize_tensor_input(inp['index'], batch.shape)
-                self.it.allocate_tensors()
-                inp = self.it.get_input_details()[0]
-            self.it.set_tensor(inp['index'], batch)
-            self.it.invoke()
-            out.append(self.it.get_tensor(self.it.get_output_details()[0]['index']).reshape(len(batch), -1).copy())
-        return np.concatenate(out)
+        with torch.no_grad():
+            for i in range(0, len(arrays), bs):
+                out.append(net(torch.from_numpy(np.stack(arrays[i:i + bs]))).numpy())
+        return np.concatenate(out) if out else np.zeros((0, DIM), np.float32)
+    return run
+
+
+def make_projection(pictures):
+    # The 128 directions that keep the most of DINOv2's 768 numbers (not centred: tested best on real scans).
+    net = phone_model(np.eye(FULL, PROJ, dtype=np.float32))
+    feats = embedder(net)([prepare(im) for im in pictures])[:, PROJ:]
+    _, _, vt = np.linalg.svd(feats, full_matrices=False)
+    return vt[:PROJ].T.astype(np.float32)
+
+
+def to_tflite(net, path):
+    import torch, litert_torch
+    sample = (torch.zeros(1, SIZE, SIZE, 3),)
+    litert_torch.convert(net, sample).export(path)
 
 
 # ---------- index files ----------
@@ -229,7 +198,7 @@ def main():
     ap.add_argument('--games', default='')
     ap.add_argument('--cap', type=int, default=30000, help='new cards per run (all games together)')
     ap.add_argument('--selftest', type=int, default=0, help='check accuracy on N photo-like copies per game')
-    ap.add_argument('--train', type=int, default=3000, help='cards per game used to train the model')
+    ap.add_argument('--train', type=int, default=700, help='cards per game used to set up the quick pass')
     ap.add_argument('--retrain', action='store_true')
     args = ap.parse_args()
 
@@ -255,11 +224,13 @@ def main():
         except Exception: prev_meta = None
     model_path = os.path.join(art_dir, 'model.tflite')
     fresh = args.retrain or not prev_meta or prev_meta.get('version') != VERSION
+    proj_path = os.path.join(art_dir, 'proj.npy')
     if not fresh:
-        b = get_previous(pages + 'art/model.tflite')
-        if not b:
+        b, w = get_previous(pages + 'art/model.tflite'), get_previous(pages + 'art/proj.npy')
+        if not b or not w:
             raise RuntimeError("Couldn't download yesterday's model; keeping yesterday's files instead of starting over")
         open(model_path, 'wb').write(b)
+        open(proj_path, 'wb').write(w)
 
     rng = np.random.default_rng(7)
     test = {g: list(rng.choice(want[g], size=min(args.selftest, len(want[g])), replace=False)) if args.selftest else [] for g in games}
@@ -267,30 +238,25 @@ def main():
     if fresh:
         t0 = time.time()
         held = set(p for g in games for p in test[g])
-        train_ids = []
+        sample_ids = []
         for g in games:
             ids = [p for p in want[g] if p not in held]
-            train_ids += list(rng.choice(ids, size=min(len(ids), args.train), replace=False))
-        base = base_model()
-        # Pictures are fetched and turned into features 512 at a time, so only the features stay in memory.
-        clean, views, n = [], [[], []], 0
-        for i in range(0, len(train_ids), 512):
-            got = fetch_many(train_ids[i:i + 512])
-            n += len(got)
-            clean.append(run_keras(base, [prepare(im) for _, im in got]))
-            for v in views:
-                v.append(run_keras(base, [prepare(jitter(im, rng)) for _, im in got]))
-            del got
-        clean = np.concatenate(clean).astype(np.float32)
-        views = [np.concatenate(v).astype(np.float32) for v in views]
-        print(f'Training on {n} cards ({time.time() - t0:.0f}s to prepare)')
-        dense = train_head(clean, views, rng)
-        to_tflite(final_model(base, dense), model_path)
+            sample_ids += list(rng.choice(ids, size=min(len(ids), args.train), replace=False))
+        pics = [im for i in range(0, len(sample_ids), 512) for _, im in fetch_many(sample_ids[i:i + 512])]
+        W = make_projection(pics)
+        del pics
+        np.save(proj_path, W)
+        to_tflite(phone_model(W), model_path)
         print(f'Model ready ({os.path.getsize(model_path) / 1e6:.1f} MB, {time.time() - t0:.0f}s)')
 
-    model = Lite(model_path)
+    model = embedder(phone_model(np.load(proj_path)))
     budget = args.cap
-    out_meta = {'version': VERSION, 'dim': DIM, 'size': SIZE, 'scale': '-1..1', 'model': 'model.tflite', 'games': {}}
+    out_meta = {'version': VERSION, 'dim': DIM, 'size': SIZE, 'scale': '-1..1', 'model': 'model.tflite',
+                # The phone's quick pass uses the first COARSE numbers; the score is the exact part (from PROJ on).
+                'parts': {'coarse': COARSE, 'fine': PROJ},
+                # Score rules for this model (from real scans): sure when the best card scores this and leads by gap.
+                'tune': {'sure': 0.80, 'gap': 0.03, 'same': 0.01, 'seen': 0.60},
+                'games': {}}
     for g in games:
         pids, codes = np.zeros(0, np.int32), np.zeros((0, DIM), np.int8)
         if not fresh:
@@ -389,7 +355,7 @@ def main():
             t0 = time.time()
             q = model([prepare(jitter(im, trng)) for _, im in got])
             ms = (time.time() - t0) / max(1, len(got)) * 1000
-            scores = (to_codes(q).astype(np.int32) @ codes.astype(np.int32).T) / 65536.0
+            scores = (to_codes(q)[:, PROJ:].astype(np.int32) @ codes[:, PROJ:].astype(np.int32).T) / 65536.0
             order = np.argsort(-scores, axis=1)[:, :3]
             truth = np.array([p for p, _ in got])
             ok = pids[order[:, 0]] == truth
@@ -400,8 +366,8 @@ def main():
             print(f'SELFTEST {g}: exact card top-1 {ok.mean():.1%}, top-3 {top3:.1%}; right card name top-1 {same:.1%} '
                   f'(over {len(got)} photo-like copies; {ms:.0f} ms per picture on this server)')
             print(f'  scores right: {pct(s1[ok])} | wrong: {pct(s1[~ok])} | gap right: {pct((s1 - s2)[ok])} | gap wrong: {pct((s1 - s2)[~ok])}')
-            for th in (0.6, 0.7, 0.8):
-                for gap in (0.05, 0.1):
+            for th in (0.75, 0.8, 0.85):
+                for gap in (0.02, 0.03, 0.05):
                     sure = (s1 >= th) & (s1 - s2 >= gap)
                     if sure.any():
                         print(f'  sure at score>={th} gap>={gap}: {sure.mean():.0%} of scans, {ok[sure].mean():.1%} of those right')
@@ -417,7 +383,7 @@ def keep_previous(out):
     if not raw:
         return
     m = json.loads(raw)
-    for name in ['model.tflite'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})] + [f'{g}.nopic' for g in m.get('games', {})]:
+    for name in ['model.tflite', 'proj.npy'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})] + [f'{g}.nopic' for g in m.get('games', {})]:
         b = get_previous(pages + 'art/' + name)
         if b: open(os.path.join(art_dir, name), 'wb').write(b)
     open(os.path.join(art_dir, 'meta.json'), 'wb').write(raw)
