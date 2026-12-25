@@ -305,8 +305,20 @@ def main():
             subs[pid] = CLEAN.get(sib) or IMG.format(sib)
             CLEAN[pid] = subs[pid]
             return True
+        # Cards using a borrowed picture: each day, check a batch to see if TCGplayer now has their own picture.
+        # When it does, the card shows its real picture and is fingerprinted again from it.
+        recovered = set()
+        recheck = sorted(p for p in nopic if p in live and p not in CLEAN)
+        if recheck:
+            n = min(len(recheck), 1500)
+            start = (int(time.time() // 86400) * n) % len(recheck)
+            batch = (recheck + recheck)[start:start + n]
+            recovered = set(p for p, _ in fetch_many(batch))
+            if recovered:
+                nopic -= recovered
+                print(f'  {g}: {len(recovered)} cards now have their own picture (checked {len(batch)} of {len(recheck)})')
         stuck = set(p for p in nopic if p in live and not use_sibling(p))
-        keep = np.array([p in live and (p not in CLEAN or p in done_clean) for p in pids], dtype=bool)
+        keep = np.array([p in live and p not in recovered and (p not in CLEAN or p in done_clean) for p in pids], dtype=bool)
         pids, codes = pids[keep], codes[keep]
         have = set(pids.tolist())
         # Cards that had no picture last time are tried again too (a picture may have been added since).
