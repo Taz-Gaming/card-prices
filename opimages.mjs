@@ -14,6 +14,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 const OUT = process.argv[2] || 'public';
 const UA = 'CardBinderPriceSync/1.0 (personal collection app)';
 const API = 'https://optcgapi.com/api/';
+const ASIA = 'https://asia-en.onepiece-cardgame.com';
 // Bandai's official English card list keeps one picture per image id. Tried in order; the first that works is used.
 const PATTERNS = [
   'https://en.onepiece-cardgame.com/images/cardlist/card/{id}.png',
@@ -42,9 +43,9 @@ function parse(name) {
 }
 
 // Every card picture on Bandai's English card list: number -> image ids (OP17-119, OP17-119_p1, …).
-async function bandaiList() {
+async function bandaiList(site = 'https://en.onepiece-cardgame.com') {
   const out = new Map();
-  const home = await (await fetch('https://en.onepiece-cardgame.com/cardlist/', { headers: { 'User-Agent': UA } })).text();
+  const home = await (await fetch(`${site}/cardlist/`, { headers: { 'User-Agent': UA } })).text();
   const series = [...new Set([...home.matchAll(/<option[^>]*value="(\d{6})"/g)].map((m) => m[1]))];
   const add = (html) => {
     for (const m of html.matchAll(/data-src="[^"]*cardlist\/card\/(([A-Z0-9]+-[A-Z0-9]+)(?:_[a-z0-9]+)?)\.png[^"]*"/g)) {
@@ -55,9 +56,9 @@ async function bandaiList() {
   add(home);
   for (const id of series) {
     await new Promise((r) => setTimeout(r, 400)); // gentle: one page at a time
-    try { add(await (await fetch(`https://en.onepiece-cardgame.com/cardlist/?series=${id}`, { headers: { 'User-Agent': UA } })).text()); } catch {}
+    try { add(await (await fetch(`${site}/cardlist/?series=${id}`, { headers: { 'User-Agent': UA } })).text()); } catch {}
   }
-  console.log(`Bandai card list: ${series.length} series, ${out.size} card numbers`);
+  console.log(`Bandai card list (${site}): ${series.length} series, ${out.size} card numbers`);
   return out;
 }
 
@@ -100,6 +101,7 @@ async function main() {
   const map = {};
   let exact = 0, single = 0, miss = 0;
   const misses = [];
+  const left = [];
   for (const c of cards) {
     const [pid, name, , number] = c;
     const num = String(number || '').toUpperCase();
@@ -116,10 +118,24 @@ async function main() {
       else if (tags && alts.length === 1) { id = alts[0]; single++; }
     }
     if (id) map[pid] = id;
-    else { miss++; if (misses.length < 25) misses.push(`${num} ${name}`); }
+    else { miss++; left.push({ pid, num, tags, name }); if (misses.length < 25) misses.push(`${num} ${name}`); }
+  }
+  // Still missing (usually the newest sets): Bandai's Asia English site often lists them first, same English cards.
+  let asia = 0;
+  if (left.length) {
+    let list = new Map();
+    try { list = await bandaiList(ASIA); } catch (e) { console.log('Asia card list skipped:', e.message); }
+    const asiaUrl = url.replace('https://en.onepiece-cardgame.com', ASIA);
+    for (const c of left) {
+      const ids = [...(list.get(c.num) ?? [])];
+      const plain = ids.filter((x) => x === c.num), alts = ids.filter((x) => x !== c.num);
+      const id = !c.tags && plain.length ? plain[0] : c.tags && alts.length === 1 ? alts[0] : null;
+      if (id) { map[c.pid] = asiaUrl.replace('{id}', id); asia++; miss--; }
+    }
+    if (asia) console.log(`  ${asia} more from the Asia English card list, e.g. ${Object.values(map).find((v) => String(v).startsWith('http'))}`);
   }
   // Spot-check a few matched pictures really exist.
-  const sample = Object.values(map).filter((_, i) => i % Math.max(1, Math.floor(Object.keys(map).length / 8)) === 0).slice(0, 8);
+  const sample = Object.values(map).filter((v) => !String(v).startsWith('http')).filter((_, i) => i % Math.max(1, Math.floor(Object.keys(map).length / 8)) === 0).slice(0, 8);
   let okCount = 0;
   for (const id of sample) {
     if (await works(url.replace('{id}', id))) okCount++;

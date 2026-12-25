@@ -214,7 +214,7 @@ def main():
         img = files[g].get('img')
         if img:
             for pid, iid in img['map'].items():
-                CLEAN[int(pid)] = img['url'].replace('{id}', iid)
+                CLEAN[int(pid)] = iid if iid.startswith('http') else img['url'].replace('{id}', iid)
     want = {g: [c[0] for c in cards[g]] for g in games}
 
     prev_meta = None
