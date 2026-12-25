@@ -274,7 +274,8 @@ def main():
         # Cards with no TCGplayer picture (often special printings like Cosmos holos or jumbo cards): show and
         # fingerprint the picture of the same card number in the same set, or the same card elsewhere.
         nopic = set()
-        b = get_previous(pages + f'art/{g}.nopic') if not fresh else None
+        # Kept even when the model changes: it's about pictures, not fingerprints (losing it blanked pictures, Dec 24).
+        b = get_previous(pages + f'art/{g}.nopic')
         if b: nopic = set(np.frombuffer(b, dtype='<i4').tolist())
         by_num, by_name = {}, {}
         def num_of(c):
