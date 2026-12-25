@@ -68,7 +68,11 @@ async function syncGame(game, categoryId) {
         const number = ext(p, 'Number');
         const rarity = ext(p, 'Rarity');
         keep.add(p.productId);
-        if (!number && !rarity) sealed.push([p.productId, p.name, g.groupId]);
+        if (!number && !rarity) {
+          // The barcode (UPC/EAN), when TCGplayer lists one, so the app can scan sealed products.
+          const upc = String(ext(p, 'UPC') || '').replace(/\D/g, '');
+          sealed.push(upc.length >= 8 ? [p.productId, p.name, g.groupId, upc] : [p.productId, p.name, g.groupId]);
+        }
         else {
           const type = game === 'yugioh' ? ygoType(ext(p, 'Card Type')) : '';
           cards.push(type ? [p.productId, p.name, g.groupId, number, rarity, type] : [p.productId, p.name, g.groupId, number, rarity]);
