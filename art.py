@@ -173,6 +173,84 @@ def read_index(buf):
     return pids.copy(), codes.copy()
 
 
+# ---------- shared phone scans ----------
+# People who leave Settings › Help improve scanning on share the fingerprint of each scan that found a card
+# (numbers only, never the photo). They're read here with the Firebase service key (GitHub secret FIREBASE_SA)
+# and blended into each card's fingerprint: real phone photos (glare, tilt, lighting) make matches better for
+# everyone, and cards with no picture at all (brand-new sets) become scannable once 2 people have scanned them.
+FIREBASE_PROJECT = 'card-binder-59f19'
+
+def load_scans():
+    sa = os.environ.get('FIREBASE_SA', '').strip()
+    if not sa:
+        print('Shared scans: no FIREBASE_SA secret yet, skipped')
+        return {}
+    try:
+        import base64
+        from google.oauth2 import service_account
+        import google.auth.transport.requests
+        cred = service_account.Credentials.from_service_account_info(json.loads(sa), scopes=['https://www.googleapis.com/auth/datastore'])
+        cred.refresh(google.auth.transport.requests.Request())
+        base = f'https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT}/databases/(default)/documents/scans?pageSize=1000'
+        out, token, n = {}, '', 0
+        while True:
+            req = urllib.request.Request(base + (f'&pageToken={token}' if token else ''), headers={'Authorization': f'Bearer {cred.token}'})
+            page = json.load(urllib.request.urlopen(req, timeout=60))
+            for d in page.get('documents', []):
+                f = d.get('fields', {})
+                try:
+                    if int(f['v']['integerValue']) != VERSION: continue
+                    pid = int(f['pid']['integerValue'])
+                    fp = np.frombuffer(base64.b64decode(f['fp']['stringValue']), dtype=np.int8)
+                    if fp.size != DIM: continue
+                    out.setdefault(pid, []).append(fp.astype(np.float32) / 256.0)
+                    n += 1
+                except Exception:
+                    continue
+            token = page.get('nextPageToken')
+            if not token or n > 500000: break
+        print(f'Shared scans: {n} scans of {len(out)} cards')
+        return out
+    except Exception as e:
+        print('Shared scans skipped:', e)
+        return {}
+
+def unit_parts(v):
+    v = v.copy()
+    for a, b in ((0, PROJ), (PROJ, DIM)):
+        v[a:b] /= max(np.linalg.norm(v[a:b]), 1e-6)
+    return v
+
+def blend_scans(pids, codes, scans):
+    # Each card: its picture's fingerprint plus the average of people's scans of it (up to equal weight after 3).
+    # A scan that looks nothing like the card's picture (someone picked the wrong card) is left out.
+    if not scans: return pids, codes, 0, 0
+    codes = codes.copy()
+    where = {int(p): i for i, p in enumerate(pids.tolist())}
+    blended, added, new_p, new_c = 0, 0, [], []
+    for pid, fps in scans.items():
+        fps = np.stack(fps)
+        i = where.get(pid)
+        if i is not None:
+            base = unit_parts(codes[i].astype(np.float32) / 256.0)
+            ok = fps[(fps[:, PROJ:] @ base[PROJ:]) >= 0.45]
+            if not len(ok): continue
+            mean = unit_parts(ok.mean(axis=0))
+            codes[i] = to_codes(unit_parts(base + mean * min(len(ok), 3) / 3.0))
+            blended += 1
+        elif len(fps) >= 2:
+            # No picture to start from: needs two people's scans that agree with each other.
+            mean = unit_parts(fps.mean(axis=0))
+            ok = fps[(fps[:, PROJ:] @ mean[PROJ:]) >= 0.6]
+            if len(ok) < 2: continue
+            new_p.append(pid); new_c.append(to_codes(unit_parts(ok.mean(axis=0))))
+            added += 1
+    if new_p:
+        pids = np.concatenate([pids, np.array(new_p, np.int32)])
+        codes = np.concatenate([codes, np.stack(new_c)])
+    return pids, codes, blended, added
+
+
 def write_index(path, pids, codes):
     with open(path, 'wb') as f:
         f.write(struct.pack('<IH', len(pids), DIM))
@@ -257,10 +335,12 @@ def main():
                 # Score rules for this model (from real scans): sure when the best card scores this and leads by gap.
                 'tune': {'sure': 0.80, 'gap': 0.03, 'same': 0.01, 'seen': 0.60},
                 'games': {}}
+    scans = load_scans()
     for g in games:
         pids, codes = np.zeros(0, np.int32), np.zeros((0, DIM), np.int8)
         if not fresh:
-            b = get_previous(pages + f'art/{g}.bin')
+            # The picture-only fingerprints (before shared scans were blended in) are kept as {g}.pics.bin.
+            b = get_previous(pages + f'art/{g}.pics.bin') or get_previous(pages + f'art/{g}.bin')
             if b:
                 pids, codes = read_index(b)
             elif prev_meta.get('games', {}).get(g, {}).get('count'):
@@ -342,6 +422,9 @@ def main():
         if new_p:
             pids = np.concatenate([pids, np.array(new_p, np.int32)])
             codes = np.concatenate([codes] + new_c)
+        write_index(os.path.join(art_dir, f'{g}.pics.bin'), pids, codes)
+        pids, codes, nb, na = blend_scans(pids, codes, {p: v for p, v in scans.items() if p in live})
+        if nb or na: print(f'  {g}: shared scans improved {nb} cards and made {na} picture-less cards scannable')
         write_index(os.path.join(art_dir, f'{g}.bin'), pids, codes)
         np.array(sorted(p for p in nopic if p in live), dtype='<i4').tofile(os.path.join(art_dir, f'{g}.nopic'))
         if subs:
@@ -396,7 +479,7 @@ def keep_previous(out):
     if not raw:
         return
     m = json.loads(raw)
-    for name in ['model.tflite', 'proj.npy'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})] + [f'{g}.nopic' for g in m.get('games', {})]:
+    for name in ['model.tflite', 'proj.npy'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.pics.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})] + [f'{g}.nopic' for g in m.get('games', {})]:
         b = get_previous(pages + 'art/' + name)
         if b: open(os.path.join(art_dir, name), 'wb').write(b)
     open(os.path.join(art_dir, 'meta.json'), 'wb').write(raw)

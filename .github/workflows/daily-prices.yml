@@ -46,10 +46,11 @@ jobs:
         # Adds up to 40,000 new cards a day; the first fill-in of every game takes about a week.
         run: |
           pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet litert-torch numpy pillow
+          pip install --quiet litert-torch numpy pillow google-auth requests
           python art.py public --cap 40000 --selftest 60
         env:
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
         continue-on-error: true
       - name: Recount file sizes for the app's download check
         run: node fixmeta.mjs public
