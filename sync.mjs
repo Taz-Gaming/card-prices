@@ -67,6 +67,8 @@ async function syncGame(game, categoryId) {
       for (const p of products) {
         const number = ext(p, 'Number');
         const rarity = ext(p, 'Rarity');
+        // Online code cards (Pokémon TCG Live and similar) aren't collectible cards: left out of sets and counts.
+        if (/^code card/i.test(rarity) || /^code card\b/i.test(p.name)) continue;
         keep.add(p.productId);
         if (!number && !rarity) {
           // The barcode (UPC/EAN), when TCGplayer lists one, so the app can scan sealed products.
