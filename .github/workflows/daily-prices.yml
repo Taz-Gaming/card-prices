@@ -34,9 +34,7 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=6144
       # Turned off Dec 25, 2026: Bandai's own card pictures now carry a SAMPLE stamp too (and the Asia site's
       # aren't in English), so they're no better than TCGplayer's. The app uses TCGplayer's pictures again.
-      # - name: Clean One Piece pictures (no SAMPLE stamp)
-      #   run: node opimages.mjs public
-      #   continue-on-error: true
+      # (The old opimages.mjs step was removed; it's in the repo's history if ever needed.)
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
