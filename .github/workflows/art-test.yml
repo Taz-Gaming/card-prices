@@ -5,7 +5,8 @@ on:
 permissions:
   contents: write
 env:
-  QUICK: '1'
+  QUICK: '0'
+  TRAIN_MIN: '150'
 jobs:
   pics:
     runs-on: ubuntu-latest
