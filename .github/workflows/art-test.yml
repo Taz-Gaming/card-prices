@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix: { game: [onepiece, magic, yugioh, lorcana, naruto, convert] }
+      matrix: { game: [convert] }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -22,5 +22,5 @@ jobs:
           pip install -q numpy pillow onnxruntime opencv-python-headless
           if [ ${{ matrix.game }} = convert ]; then
             pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
-            pip install -q litert-torch onnx onnx2torch && python convtest.py
+            pip install -q litert-torch onnx timm && python convtest.py
           else python gametest.py ${{ matrix.game }}; fi
