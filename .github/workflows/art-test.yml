@@ -1,0 +1,42 @@
+name: Art fingerprint test
+on:
+  push:
+    branches: [model-test]
+permissions:
+  contents: write
+env:
+  QUICK: '1'
+jobs:
+  pics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - run: pip install -q numpy pillow && python modeltest.py pics pics && tar cf pics.tar pics
+      - uses: actions/upload-artifact@v4
+        with: { name: pics, path: pics.tar, retention-days: 1 }
+  run:
+    needs: pics
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: { model: [v2, v3, v3plus, v2ft, v3ft] }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - uses: actions/download-artifact@v4
+        with: { name: pics }
+      - run: |
+          tar xf pics.tar && rm pics.tar
+          pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -q timm onnx numpy pillow opencv-python-headless
+          python modeltest.py run ${{ matrix.model }} pics out
+      - name: Send results back on a throwaway branch
+        run: |
+          mv out /tmp/out && ls -la /tmp/out && cd /tmp/out && git init -q -b r . && git add -A
+          git -c user.name=test -c user.email=test@users.noreply.github.com commit -qm "Model test results: ${{ matrix.model }}"
+          git push -q -f https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git r:model-out-${{ matrix.model }}
