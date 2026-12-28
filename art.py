@@ -112,7 +112,10 @@ def dino():
     if _dino is None:
         import torch
         torch.set_num_threads(os.cpu_count() or 4)
-        _dino = torch.hub.load('facebookresearch/dinov2', 'dinov2_vits14').eval()
+        # skip_validation: don't ask GitHub's API whether the repo is a fork. GitHub's shared limit for
+        # anonymous API calls from Actions machines ran out on Dec 28, 2026 and crashed this step.
+        _dino = torch.hub.load('facebookresearch/dinov2', 'dinov2_vits14',
+                               skip_validation=True, trust_repo=True).eval()
     return _dino
 
 
