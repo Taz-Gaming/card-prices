@@ -43,10 +43,9 @@ jobs:
         continue-on-error: true
       - name: Card art fingerprints (for the camera scanner)
         timeout-minutes: 150
-        # Adds up to 40,000 new cards a day; the first fill-in of every game takes about a week.
+        # The first full set of every game is in the release scanner-model-5; this adds new cards (up to 40,000 a day).
         run: |
-          pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet litert-torch numpy pillow google-auth requests
+          pip install --quiet onnxruntime numpy pillow google-auth requests
           python art.py public --cap 40000 --selftest 60
         env:
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
@@ -73,6 +72,8 @@ jobs:
           fi
       - name: Add web pages (privacy policy, terms of use)
         run: if [ -d site ]; then cp -r site/. public/; fi
+      - name: Size of the site (GitHub allows 1 GB)
+        run: du -sm public public/* | sort -rn | head -8
       - uses: actions/upload-pages-artifact@v5
         with:
           path: public
