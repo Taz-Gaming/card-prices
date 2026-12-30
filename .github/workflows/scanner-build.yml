@@ -6,7 +6,7 @@ permissions:
   contents: write
 jobs:
   base:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
@@ -22,7 +22,7 @@ jobs:
         with: { name: base, retention-days: 1, path: "model.onnx\nmodel.tflite\nproj.npy\nDINOv3-LICENSE.md" }
   cards:
     needs: base
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       matrix: { i: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] }
@@ -38,7 +38,7 @@ jobs:
         with: { name: "s${{ matrix.i }}", path: out, retention-days: 1 }
   publish:
     needs: cards
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
