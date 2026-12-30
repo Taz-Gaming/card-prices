@@ -1,0 +1,52 @@
+name: Scanner model build
+on:
+  push:
+    branches: [scanner-build]
+permissions:
+  contents: write
+jobs:
+  base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - run: |
+          git clone -q --depth 1 -b model-out-v3ft https://github.com/${{ github.repository }} b && cat b/v3ftmix.onnx.* > model.onnx && rm -rf b
+          pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -q timm onnx onnxruntime litert-torch numpy pillow
+          python build5.py base
+          curl -sfL https://huggingface.co/timm/vit_small_patch16_dinov3.lvd1689m/resolve/main/LICENSE.md -o DINOv3-LICENSE.md && head -5 DINOv3-LICENSE.md && wc DINOv3-LICENSE.md
+      - uses: actions/upload-artifact@v4
+        with: { name: base, retention-days: 1, path: "model.onnx\nmodel.tflite\nproj.npy\nDINOv3-LICENSE.md" }
+  cards:
+    needs: base
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      matrix: { i: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] }
+      max-parallel: 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - uses: actions/download-artifact@v4
+        with: { name: base }
+      - run: pip install -q onnxruntime numpy pillow && python build5.py shard ${{ matrix.i }} 12
+      - uses: actions/upload-artifact@v4
+        with: { name: "s${{ matrix.i }}", path: out, retention-days: 1 }
+  publish:
+    needs: cards
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - uses: actions/download-artifact@v4
+        with: { path: all }
+      - run: |
+          pip install -q numpy pillow && python build5.py merge all rel && cp all/base/* rel/ && ls -la rel
+          gh release create scanner-model-5 --target main --latest=false --title "Scanner model 5" --notes "Built with DINOv3. The card scanner's picture model (further trained on card pictures) and its first full set of card fingerprints, read by art.py. DINOv3 license: DINOv3-LICENSE.md." rel/*
+        env: { GH_TOKEN: "${{ github.token }}" }

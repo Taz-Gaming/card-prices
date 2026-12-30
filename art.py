@@ -4,15 +4,18 @@
 # image model. The phone runs the very same model file (model.tflite) on the camera picture and finds the
 # closest fingerprints, all offline.
 #
-# The model is DINOv2 (small), which recognises the same picture in real phone photos (glare, tilt,
-# table around the card) far better than the earlier MobileNetV2 one did: tested on real scans, Dec 2026.
-# A fingerprint has two parts: 128 numbers for a quick first pass over every card, then 768 numbers to
-# rank the closest few hundred exactly. It's set up once, then kept: fingerprints made with different
-# models can't be compared. Each daily run only adds new
-# cards (up to a cap, so the first fill-in is spread over a few days). Previous files are read back from
-# the live site.
+# The model is DINOv3 (small) by Meta, further trained on card pictures against rough phone-photo imitations and
+# blended half and half with the original (Dec 2026). On real scans it finds the right card far more often than the
+# DINOv2 one before it. Built with DINOv3; its license is published next to the model (DINOv3-LICENSE.md).
+# The model and the first full set of fingerprints live in this repo's release "scanner-model-5" (made once by
+# build5.py). Fingerprints made with different models can't be compared, so they're kept in their own folder, art5.
+# The old folder, art, is copied along unchanged for phones still on an app from before January 2027.
 #
-# Usage: python art.py <public dir> [--games a,b] [--cap N] [--selftest N] [--retrain]
+# A fingerprint has two parts: 128 numbers for a quick first pass over every card, then 768 numbers to
+# rank the closest few hundred exactly. Each daily run only adds new cards (up to a cap). Previous files are
+# read back from the live site.
+#
+# Usage: python art.py <public dir> [--games a,b] [--cap N] [--selftest N]
 
 import argparse, io, json, os, re, struct, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -23,8 +26,10 @@ from PIL import Image, ImageEnhance, ImageFilter
 PROJ, FULL = 128, 768  # quick-pass part, exact part
 DIM = PROJ + FULL       # fingerprint length (int8 each)
 COARSE = 64             # numbers the phone's quick pass uses (the most telling ones come first)
-SIZE = 224              # model input size (square, RGB, values -1..1)
-VERSION = 4           # bump if the model, the picture preparation or the format changes (forces a rebuild)
+SIZE = 256              # model input size (square, RGB, values -1..1)
+VERSION = 5           # which model made the fingerprints (a new model needs a new folder and release)
+FOLDER, OLD = 'art5', 'art'
+SEED = 'https://github.com/Taz-Gaming/card-prices/releases/download/scanner-model-5/'
 IMG = 'https://tcgplayer-cdn.tcgplayer.com/product/{}_200w.jpg'
 UA = 'CardBinderArt/1.0 (personal collection app)'
 
@@ -69,7 +74,7 @@ def fetch_many(pids):
 
 
 def prepare(img):
-    # The phone does exactly this: whole card, squeezed to 224 x 224, RGB, values scaled to -1..1.
+    # The phone does exactly this: whole card, squeezed to 256 x 256, RGB, values scaled to -1..1.
     img = img.convert('RGB').resize((SIZE, SIZE), Image.BILINEAR)
     return np.asarray(img, dtype=np.float32) / 127.5 - 1.0
 
@@ -103,63 +108,20 @@ def card_base(name):
 
 # ---------- model ----------
 
-MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-_dino = None
+# model.onnx: pictures (n x 3 x 256 x 256, 0..1) -> 768 numbers scaled to length 1. The phone's model.tflite is the
+# same network with the quick part (768 -> 128 numbers, proj.npy) built in.
 
-
-def dino():
-    global _dino
-    if _dino is None:
-        import torch
-        torch.set_num_threads(os.cpu_count() or 4)
-        # skip_validation: don't ask GitHub's API whether the repo is a fork. GitHub's shared limit for
-        # anonymous API calls from Actions machines ran out on Dec 28, 2026 and crashed this step.
-        _dino = torch.hub.load('facebookresearch/dinov2', 'dinov2_vits14',
-                               skip_validation=True, trust_repo=True).eval()
-    return _dino
-
-
-def phone_model(W):
-    # The phone's model: picture (1 x 224 x 224 x 3, values -1..1) -> [quick part (128), exact part (768)],
-    # each scaled to length 1. W turns DINOv2's 768 numbers into the 128 quick-pass ones.
-    import torch
-    d = dino()
-    Wt = torch.tensor(np.asarray(W, np.float32))
-    m = torch.tensor(MEAN).view(1, 3, 1, 1); sd = torch.tensor(STD).view(1, 3, 1, 1)
-
-    class Phone(torch.nn.Module):
-        def forward(self, x):
-            x = ((x + 1) / 2).permute(0, 3, 1, 2)
-            o = d.forward_features((x - m) / sd)
-            f = torch.cat([o['x_norm_clstoken'], o['x_norm_patchtokens'].mean(1)], 1)
-            p = f @ Wt
-            return torch.cat([p / torch.linalg.norm(p, dim=1, keepdim=True), f / torch.linalg.norm(f, dim=1, keepdim=True)], 1)
-    return Phone().eval()
-
-
-def embedder(net):
-    import torch
+def embedder(onnx_path, W):
+    import onnxruntime as ort
+    net = ort.InferenceSession(onnx_path)
     def run(arrays, bs=32):
         out = []
-        with torch.no_grad():
-            for i in range(0, len(arrays), bs):
-                out.append(net(torch.from_numpy(np.stack(arrays[i:i + bs]))).numpy())
+        for i in range(0, len(arrays), bs):
+            f = net.run(None, {'x': (np.stack(arrays[i:i + bs]).transpose(0, 3, 1, 2) + 1) / 2})[0]
+            p = f @ W
+            out.append(np.concatenate([p / np.linalg.norm(p, axis=1, keepdims=True), f / np.linalg.norm(f, axis=1, keepdims=True)], 1))
         return np.concatenate(out) if out else np.zeros((0, DIM), np.float32)
     return run
-
-
-def make_projection(pictures):
-    # The 128 directions that keep the most of DINOv2's 768 numbers (not centred: tested best on real scans).
-    net = phone_model(np.eye(FULL, PROJ, dtype=np.float32))
-    feats = embedder(net)([prepare(im) for im in pictures])[:, PROJ:]
-    _, _, vt = np.linalg.svd(feats, full_matrices=False)
-    return vt[:PROJ].T.astype(np.float32)
-
-
-def to_tflite(net, path):
-    import torch, litert_torch
-    sample = (torch.zeros(1, SIZE, SIZE, 3),)
-    litert_torch.convert(net, sample).export(path)
 
 
 # ---------- index files ----------
@@ -236,7 +198,7 @@ def blend_scans(pids, codes, scans):
         i = where.get(pid)
         if i is not None:
             base = unit_parts(codes[i].astype(np.float32) / 256.0)
-            ok = fps[(fps[:, PROJ:] @ base[PROJ:]) >= 0.45]
+            ok = fps[(fps[:, PROJ:] @ base[PROJ:]) >= 0.6]
             if not len(ok): continue
             mean = unit_parts(ok.mean(axis=0))
             codes[i] = to_codes(unit_parts(base + mean * min(len(ok), 3) / 3.0))
@@ -244,7 +206,7 @@ def blend_scans(pids, codes, scans):
         elif len(fps) >= 2:
             # No picture to start from: needs two people's scans that agree with each other.
             mean = unit_parts(fps.mean(axis=0))
-            ok = fps[(fps[:, PROJ:] @ mean[PROJ:]) >= 0.6]
+            ok = fps[(fps[:, PROJ:] @ mean[PROJ:]) >= 0.7]
             if len(ok) < 2: continue
             new_p.append(pid); new_c.append(to_codes(unit_parts(ok.mean(axis=0))))
             added += 1
@@ -279,13 +241,12 @@ def main():
     ap.add_argument('--games', default='')
     ap.add_argument('--cap', type=int, default=30000, help='new cards per run (all games together)')
     ap.add_argument('--selftest', type=int, default=0, help='check accuracy on N photo-like copies per game')
-    ap.add_argument('--train', type=int, default=700, help='cards per game used to set up the quick pass')
-    ap.add_argument('--retrain', action='store_true')
     args = ap.parse_args()
 
     pages = os.environ.get('PAGES_URL', '').rstrip('/') + '/' if os.environ.get('PAGES_URL') else ''
-    art_dir = os.path.join(args.out, 'art')
+    art_dir = os.path.join(args.out, FOLDER)
     os.makedirs(art_dir, exist_ok=True)
+    keep_old(args.out, pages)
     meta = json.load(open(os.path.join(args.out, 'meta.json')))
     games = [g for g in (args.games.split(',') if args.games else meta['games'].keys()) if g in meta['games'] and meta['games'][g].get('cards', 1) > 0]
     games.sort(key=lambda g: meta['games'][g].get('cards', 0))  # small games first, so they finish on day one
@@ -298,67 +259,57 @@ def main():
                 CLEAN[int(pid)] = iid if iid.startswith('http') else img['url'].replace('{id}', iid)
     want = {g: [c[0] for c in cards[g]] for g in games}
 
-    prev_meta = None
-    raw = get_previous(pages + 'art/meta.json' if pages else '')
-    if raw:
-        try: prev_meta = json.loads(raw)
-        except Exception: prev_meta = None
-    model_path = os.path.join(art_dir, 'model.tflite')
-    fresh = args.retrain or not prev_meta or prev_meta.get('version') != VERSION
-    proj_path = os.path.join(art_dir, 'proj.npy')
-    if not fresh:
-        b, w = get_previous(pages + 'art/model.tflite'), get_previous(pages + 'art/proj.npy')
-        if not b or not w:
-            raise RuntimeError("Couldn't download yesterday's model; keeping yesterday's files instead of starting over")
-        open(model_path, 'wb').write(b)
-        open(proj_path, 'wb').write(w)
+    # Yesterday's files from the live site; the very first time, the ones made by build5.py (in the release).
+    prev_meta, prev = None, ''
+    for base in ([pages + FOLDER + '/'] if pages else []) + [SEED]:
+        raw = get_previous(base + 'meta.json')
+        try: m = json.loads(raw) if raw else None
+        except Exception: m = None
+        if m and m.get('version') == VERSION:
+            prev_meta, prev = m, base
+            break
+    if not prev_meta:
+        raise RuntimeError("Couldn't read yesterday's fingerprints")
+    for name in ('model.tflite', 'proj.npy', 'DINOv3-LICENSE.md'):
+        b = get_previous(prev + name) or get_previous(SEED + name)
+        if not b: raise RuntimeError(f"Couldn't download {name}")
+        open(os.path.join(art_dir, name), 'wb').write(b)
+    onnx = get_previous(SEED + 'model.onnx')
+    if not onnx: raise RuntimeError("Couldn't download the model")
+    open('model5.onnx', 'wb').write(onnx)
+    del onnx
 
     rng = np.random.default_rng(7)
     test = {g: list(rng.choice(want[g], size=min(args.selftest, len(want[g])), replace=False)) if args.selftest else [] for g in games}
 
-    if fresh:
-        t0 = time.time()
-        held = set(p for g in games for p in test[g])
-        sample_ids = []
-        for g in games:
-            ids = [p for p in want[g] if p not in held]
-            sample_ids += list(rng.choice(ids, size=min(len(ids), args.train), replace=False))
-        pics = [im for i in range(0, len(sample_ids), 512) for _, im in fetch_many(sample_ids[i:i + 512])]
-        W = make_projection(pics)
-        del pics
-        np.save(proj_path, W)
-        to_tflite(phone_model(W), model_path)
-        print(f'Model ready ({os.path.getsize(model_path) / 1e6:.1f} MB, {time.time() - t0:.0f}s)')
-
-    model = embedder(phone_model(np.load(proj_path)))
+    model = embedder('model5.onnx', np.load(os.path.join(art_dir, 'proj.npy')))
     budget = args.cap
     out_meta = {'version': VERSION, 'dim': DIM, 'size': SIZE, 'scale': '-1..1', 'model': 'model.tflite',
                 # The phone's quick pass uses the first COARSE numbers; the score is the exact part (from PROJ on).
                 'parts': {'coarse': COARSE, 'fine': PROJ},
                 # Score rules for this model (from real scans): sure when the best card scores this and leads by gap.
-                'tune': {'sure': 0.80, 'gap': 0.03, 'same': 0.01, 'seen': 0.60},
+                'tune': {'sure': 0.68, 'gap': 0.10, 'same': 0.04, 'seen': 0.50},
                 'games': {}}
     scans = load_scans()
     for g in games:
         pids, codes = np.zeros(0, np.int32), np.zeros((0, DIM), np.int8)
-        if not fresh:
-            # The picture-only fingerprints (before shared scans were blended in) are kept as {g}.pics.bin.
-            b = get_previous(pages + f'art/{g}.pics.bin') or get_previous(pages + f'art/{g}.bin')
-            if b:
-                pids, codes = read_index(b)
-            elif prev_meta.get('games', {}).get(g, {}).get('count'):
-                raise RuntimeError(f"Couldn't download yesterday's {g} fingerprints")
+        # The picture-only fingerprints (before shared scans were blended in) are kept as {g}.pics.bin.
+        b = get_previous(prev + f'{g}.pics.bin')
+        if b:
+            pids, codes = read_index(b)
+        elif prev_meta.get('games', {}).get(g, {}).get('count'):
+            raise RuntimeError(f"Couldn't download yesterday's {g} fingerprints")
         live = set(want[g])
         # Cards that now have a clean picture but were fingerprinted from the stamped one get redone.
         done_clean = set()
-        if not fresh and any(p in CLEAN for p in want[g]):
-            b = get_previous(pages + f'art/{g}.clean')
+        if any(p in CLEAN for p in want[g]):
+            b = get_previous(prev + f'{g}.clean')
             if b: done_clean = set(np.frombuffer(b, dtype='<i4').tolist())
         # Cards with no TCGplayer picture (often special printings like Cosmos holos or jumbo cards): show and
         # fingerprint the picture of the same card number in the same set, or the same card elsewhere.
         nopic = set()
         # Kept even when the model changes: it's about pictures, not fingerprints (losing it blanked pictures, Dec 24).
-        b = get_previous(pages + f'art/{g}.nopic')
+        b = get_previous(prev + f'{g}.nopic')
         if b: nopic = set(np.frombuffer(b, dtype='<i4').tolist())
         by_num, by_name = {}, {}
         def num_of(c):
@@ -472,18 +423,38 @@ def main():
                         print(f'  sure at score>={th} gap>={gap}: {sure.mean():.0%} of scans, {ok[sure].mean():.1%} of those right')
 
 
+def keep_old(out, pages):
+    # The fingerprints for apps from before January 2027, unchanged (they can't use the new model).
+    # Once nobody has those apps, delete this function and its call.
+    if not pages: return
+    raw = get_previous(f'{pages}{OLD}/meta.json')
+    if not raw:
+        print('Old fingerprints: not found, skipped')
+        return
+    os.makedirs(os.path.join(out, OLD), exist_ok=True)
+    m = json.loads(raw)
+    for name in ['model.tflite'] + [f'{g}.bin' for g in m.get('games', {})]:
+        b = get_previous(f'{pages}{OLD}/{name}') or get_previous(f'{pages}{OLD}/{name}')
+        if not b:
+            print(f'Old fingerprints: {name} missing')
+            continue
+        open(os.path.join(out, OLD, name), 'wb').write(b)
+    open(os.path.join(out, OLD, 'meta.json'), 'wb').write(raw)
+
+
 def keep_previous(out):
     # Something went wrong: publish yesterday's files unchanged, so phones keep working and tomorrow's
     # run carries on where it left off (instead of starting over).
     pages = os.environ.get('PAGES_URL', '').rstrip('/') + '/'
-    art_dir = os.path.join(out, 'art')
+    if not os.path.exists(os.path.join(out, OLD, 'meta.json')): keep_old(out, pages)
+    art_dir = os.path.join(out, FOLDER)
     os.makedirs(art_dir, exist_ok=True)
-    raw = get_previous(pages + 'art/meta.json')
+    base, raw = pages + FOLDER + '/', get_previous(pages + FOLDER + '/meta.json')
     if not raw:
         return
     m = json.loads(raw)
-    for name in ['model.tflite', 'proj.npy'] + [f'{g}.bin' for g in m.get('games', {})] + [f'{g}.pics.bin' for g in m.get('games', {})] + [f'{g}.clean' for g in m.get('games', {})] + [f'{g}.nopic' for g in m.get('games', {})]:
-        b = get_previous(pages + 'art/' + name)
+    for name in ['model.tflite', 'proj.npy', 'DINOv3-LICENSE.md'] + [f'{g}.{x}' for g in m.get('games', {}) for x in ('bin', 'pics.bin', 'clean', 'nopic')]:
+        b = get_previous(base + name)
         if b: open(os.path.join(art_dir, name), 'wb').write(b)
     open(os.path.join(art_dir, 'meta.json'), 'wb').write(raw)
 
