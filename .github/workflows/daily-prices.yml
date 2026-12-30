@@ -73,7 +73,7 @@ jobs:
       - name: Add web pages (privacy policy, terms of use)
         run: if [ -d site ]; then cp -r site/. public/; fi
       - name: Size of the site (GitHub allows 1 GB)
-        run: du -sm public public/* | sort -rn | head -8
+        run: du -sm public; du -sm public/* | sort -rn | head -6
       - uses: actions/upload-pages-artifact@v5
         with:
           path: public

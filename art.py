@@ -223,6 +223,30 @@ def write_index(path, pids, codes):
         f.write(np.asarray(codes, dtype=np.int8).tobytes())
 
 
+def split_pics(d, g, pic_pids, pic_codes, pids, codes):
+    # {g}.bin is what phones use. Only for cards that people's scans changed, the picture-only fingerprint is kept too
+    # ({g}.pics.bin), plus the list of those cards ({g}.scanned): a second full copy would push the site to GitHub's 1 GB limit.
+    pic = {int(p): i for i, p in enumerate(pic_pids.tolist())}
+    ch = [i for i, p in enumerate(pids.tolist()) if p not in pic or not np.array_equal(codes[i], pic_codes[pic[p]])]
+    keep = [pic[int(pids[i])] for i in ch if int(pids[i]) in pic]
+    np.asarray(pids[ch], '<i4').tofile(os.path.join(d, f'{g}.scanned'))
+    write_index(os.path.join(d, f'{g}.pics.bin'), pic_pids[keep], pic_codes[keep])
+    return len(ch)
+
+
+def join_pics(get, g, scanned):
+    # The other way round. scanned None: an older full {g}.pics.bin.
+    none = (np.zeros(0, np.int32), np.zeros((0, DIM), np.int8))
+    pics = get(f'{g}.pics.bin')
+    if scanned is None: return read_index(pics) if pics else none
+    b, lst = get(f'{g}.bin'), get(f'{g}.scanned') if scanned else b''
+    if not b or not pics or (scanned and not lst): return none
+    pids, codes = read_index(b)
+    keep = ~np.isin(pids, np.frombuffer(lst, '<i4'))
+    pp, pc = read_index(pics)
+    return np.concatenate([pids[keep], pp]), np.concatenate([codes[keep], pc])
+
+
 def get_previous(url):
     if not url:
         return None
@@ -288,15 +312,15 @@ def main():
                 # The phone's quick pass uses the first COARSE numbers; the score is the exact part (from PROJ on).
                 'parts': {'coarse': COARSE, 'fine': PROJ},
                 # Score rules for this model (from real scans): sure when the best card scores this and leads by gap.
-                'tune': {'sure': 0.68, 'gap': 0.10, 'same': 0.04, 'seen': 0.50},
+                'tune': {'sure': 0.68, 'gap': 0.06, 'same': 0.04, 'seen': 0.50},
                 'games': {}}
     scans = load_scans()
     for g in games:
         pids, codes = np.zeros(0, np.int32), np.zeros((0, DIM), np.int8)
-        # The picture-only fingerprints (before shared scans were blended in) are kept as {g}.pics.bin.
-        b = get_previous(prev + f'{g}.pics.bin')
-        if b:
-            pids, codes = read_index(b)
+        # Picture-only fingerprints, before shared scans were blended in (see split_pics).
+        pids, codes = join_pics(lambda name: get_previous(prev + name), g, prev_meta.get('games', {}).get(g, {}).get('scanned'))
+        if len(pids):
+            pass
         elif prev_meta.get('games', {}).get(g, {}).get('count'):
             raise RuntimeError(f"Couldn't download yesterday's {g} fingerprints")
         live = set(want[g])
@@ -376,10 +400,11 @@ def main():
         if new_p:
             pids = np.concatenate([pids, np.array(new_p, np.int32)])
             codes = np.concatenate([codes] + new_c)
-        write_index(os.path.join(art_dir, f'{g}.pics.bin'), pids, codes)
+        pic_pids, pic_codes = pids, codes
         pids, codes, nb, na = blend_scans(pids, codes, {p: v for p, v in scans.items() if p in live})
         if nb or na: print(f'  {g}: shared scans improved {nb} cards and made {na} picture-less cards scannable')
         write_index(os.path.join(art_dir, f'{g}.bin'), pids, codes)
+        scanned = split_pics(art_dir, g, pic_pids, pic_codes, pids, codes)
         np.array(sorted(p for p in nopic if p in live), dtype='<i4').tofile(os.path.join(art_dir, f'{g}.nopic'))
         if subs:
             img = files[g].setdefault('img', {'url': '', 'map': {}})
@@ -388,7 +413,7 @@ def main():
             print(f'  {len(subs)} cards without a TCGplayer picture use a matching card\'s picture')
         if any(p in CLEAN for p in want[g]):
             np.array([p for p in pids.tolist() if p in CLEAN], dtype='<i4').tofile(os.path.join(art_dir, f'{g}.clean'))
-        out_meta['games'][g] = {'count': int(len(pids)), 'of': len(want[g]), 'bytes': 6 + len(pids) * (4 + DIM)}
+        out_meta['games'][g] = {'count': int(len(pids)), 'of': len(want[g]), 'scanned': scanned, 'bytes': 6 + len(pids) * (4 + DIM)}
         print(f'{g}: {len(pids)}/{len(want[g])} cards fingerprinted (+{len(new_p)} in {time.time() - t0:.0f}s)')
 
     json.dump(out_meta, open(os.path.join(art_dir, 'meta.json'), 'w'), indent=1)
@@ -453,7 +478,7 @@ def keep_previous(out):
     if not raw:
         return
     m = json.loads(raw)
-    for name in ['model.tflite', 'proj.npy', 'DINOv3-LICENSE.md'] + [f'{g}.{x}' for g in m.get('games', {}) for x in ('bin', 'pics.bin', 'clean', 'nopic')]:
+    for name in ['model.tflite', 'proj.npy', 'DINOv3-LICENSE.md'] + [f'{g}.{x}' for g in m.get('games', {}) for x in ('bin', 'pics.bin', 'scanned', 'clean', 'nopic')]:
         b = get_previous(base + name)
         if b: open(os.path.join(art_dir, name), 'wb').write(b)
     open(os.path.join(art_dir, 'meta.json'), 'wb').write(raw)
